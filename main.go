@@ -27,7 +27,12 @@ import (
 	"github.com/xuri/excelize/v2"
 )
 
-const endpoint = "https://s6.tuoitre.vn/api/diem-thi-thpt.htm"
+const (
+	endpoint        = "https://s6.tuoitre.vn/api/diem-thi-thpt.htm"
+	defaultStartSBD = 24000001
+	defaultEndSBD   = 24044060
+	defaultSBDWidth = 8
+)
 
 type score struct {
 	SBD      string `json:"SOBAODANH"`
@@ -65,6 +70,7 @@ type checkpoint struct {
 type config struct {
 	start       int
 	end         int
+	sbdWidth    int
 	year        int
 	workers     int
 	retries     int
@@ -73,6 +79,11 @@ type config struct {
 	output      string
 	userAgent   string
 	maxBodySize int64
+}
+
+type sbdFlag struct {
+	value int
+	width int
 }
 
 func main() {
@@ -84,8 +95,10 @@ func main() {
 
 func parseFlags() config {
 	var cfg config
-	flag.IntVar(&cfg.start, "start", 24000001, "Số báo danh bắt đầu")
-	flag.IntVar(&cfg.end, "end", 24044060, "Số báo danh kết thúc")
+	startFlag := newSBDFlag(defaultStartSBD)
+	endFlag := newSBDFlag(defaultEndSBD)
+	flag.Var(startFlag, "start", "Số báo danh bắt đầu")
+	flag.Var(endFlag, "end", "Số báo danh kết thúc")
 	flag.IntVar(&cfg.year, "year", 2026, "Năm thi")
 	flag.IntVar(&cfg.workers, "workers", 12, "Số request chạy đồng thời")
 	flag.IntVar(&cfg.retries, "retries", 7, "Số lần thử tối đa cho mỗi SBD")
@@ -93,9 +106,84 @@ func parseFlags() config {
 	flag.StringVar(&cfg.checkpoint, "checkpoint", "diemthi-checkpoint.jsonl", "File checkpoint")
 	flag.StringVar(&cfg.output, "output", "diem-thi-2026.xlsx", "File Excel đầu ra")
 	flag.Parse()
+	cfg.start = startFlag.value
+	cfg.end = endFlag.value
+	cfg.sbdWidth = maxInt(defaultSBDWidth, startFlag.width, endFlag.width)
 	cfg.userAgent = "Mozilla/5.0 (compatible; DiemThiCollector/1.0)"
 	cfg.maxBodySize = 2 << 20
 	return cfg
+}
+
+func newSBDFlag(defaultValue int) *sbdFlag {
+	return &sbdFlag{
+		value: defaultValue,
+		width: maxInt(defaultSBDWidth, len(strconv.Itoa(defaultValue))),
+	}
+}
+
+func (value *sbdFlag) String() string {
+	if value == nil {
+		return ""
+	}
+	return formatSBD(value.value, value.width)
+}
+
+func (value *sbdFlag) Set(raw string) error {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return errors.New("SBD không được để trống")
+	}
+	if !isDigits(raw) {
+		return errors.New("SBD chỉ được chứa chữ số 0-9")
+	}
+	parsed, err := strconv.Atoi(raw)
+	if err != nil {
+		return fmt.Errorf("SBD không hợp lệ: %w", err)
+	}
+	value.value = parsed
+	value.width = len(raw)
+	return nil
+}
+
+func (cfg config) formatSBD(sbd int) string {
+	return formatSBD(sbd, cfg.sbdWidth)
+}
+
+func formatSBD(sbd, width int) string {
+	text := strconv.Itoa(sbd)
+	if len(text) >= width {
+		return text
+	}
+	return strings.Repeat("0", width-len(text)) + text
+}
+
+func normalizeSBD(text string, fallback int, width int) string {
+	if text == "" {
+		return formatSBD(fallback, width)
+	}
+	if len(text) >= width || !isDigits(text) {
+		return text
+	}
+	return strings.Repeat("0", width-len(text)) + text
+}
+
+func isDigits(value string) bool {
+	for _, char := range value {
+		if char < '0' || char > '9' {
+			return false
+		}
+	}
+	return value != ""
+}
+
+func maxInt(values ...int) int {
+	maximum := values[0]
+	for _, value := range values[1:] {
+		if value > maximum {
+			maximum = value
+		}
+	}
+	return maximum
 }
 
 func run(cfg config) error {
@@ -114,6 +202,9 @@ func run(cfg config) error {
 	// Failed records are retried when the program is run again.
 	done := make(map[int]bool, len(records))
 	for sbd, record := range records {
+		if sbd < cfg.start || sbd > cfg.end {
+			continue
+		}
 		if record.Status == "found" || record.Status == "empty" {
 			done[sbd] = true
 		}
@@ -121,7 +212,7 @@ func run(cfg config) error {
 
 	total := cfg.end - cfg.start + 1
 	pending := total - len(done)
-	log.Printf("Phạm vi: %d-%d (%d SBD), đã xong: %d, còn lại: %d", cfg.start, cfg.end, total, len(done), pending)
+	log.Printf("Phạm vi: %s-%s (%d SBD), đã xong: %d, còn lại: %d", cfg.formatSBD(cfg.start), cfg.formatSBD(cfg.end), total, len(done), pending)
 
 	if pending > 0 {
 		if err := collect(cfg, records, done, pending); err != nil {
@@ -295,7 +386,7 @@ func fetchWithRetry(ctx context.Context, client *http.Client, cfg config, sbd in
 
 func fetchOne(ctx context.Context, client *http.Client, cfg config, sbd int) (*score, bool, bool, error) {
 	query := url.Values{}
-	query.Set("sbd", strconv.Itoa(sbd))
+	query.Set("sbd", cfg.formatSBD(sbd))
 	query.Set("year", strconv.Itoa(cfg.year))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+"?"+query.Encode(), nil)
 	if err != nil {
@@ -329,9 +420,7 @@ func fetchOne(ctx context.Context, client *http.Client, cfg config, sbd int) (*s
 		return nil, false, false, nil
 	}
 	item := payload.Data[0]
-	if item.SBD == "" {
-		item.SBD = strconv.Itoa(sbd)
-	}
+	item.SBD = normalizeSBD(item.SBD, sbd, cfg.sbdWidth)
 	return &item, true, false, nil
 }
 
@@ -373,7 +462,9 @@ func exportExcel(cfg config, records map[int]checkpoint) error {
 			continue
 		}
 		if record.Status == "found" && record.Score != nil {
-			scores = append(scores, *record.Score)
+			item := *record.Score
+			item.SBD = normalizeSBD(item.SBD, record.SBD, cfg.sbdWidth)
+			scores = append(scores, item)
 		} else if record.Status == "failed" {
 			failures = append(failures, record)
 		}
@@ -442,8 +533,8 @@ func exportExcel(cfg config, records map[int]checkpoint) error {
 		{"THỐNG KÊ QUÉT ĐIỂM THI"},
 		{"Thời điểm xuất", time.Now().Format("02/01/2006 15:04:05")},
 		{"Năm thi", cfg.year},
-		{"SBD bắt đầu", strconv.Itoa(cfg.start)},
-		{"SBD kết thúc", strconv.Itoa(cfg.end)},
+		{"SBD bắt đầu", cfg.formatSBD(cfg.start)},
+		{"SBD kết thúc", cfg.formatSBD(cfg.end)},
 		{"Tổng SBD trong phạm vi", cfg.end - cfg.start + 1},
 		{"Có dữ liệu", found},
 		{"Không có dữ liệu", empty},
@@ -469,7 +560,7 @@ func exportExcel(cfg config, records map[int]checkpoint) error {
 			_ = file.SetCellValue("Loi", cell, header)
 		}
 		for i, failure := range failures {
-			_ = file.SetCellValue("Loi", fmt.Sprintf("A%d", i+2), strconv.Itoa(failure.SBD))
+			_ = file.SetCellValue("Loi", fmt.Sprintf("A%d", i+2), cfg.formatSBD(failure.SBD))
 			_ = file.SetCellValue("Loi", fmt.Sprintf("B%d", i+2), failure.Error)
 			_ = file.SetCellValue("Loi", fmt.Sprintf("C%d", i+2), failure.Checked)
 		}
