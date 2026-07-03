@@ -3,6 +3,26 @@
 Chương trình gọi API Tuổi Trẻ cho một dải số báo danh, tự retry khi gặp lỗi tạm
 thời, lưu checkpoint và xuất kết quả sang Excel.
 
+Quét toàn bộ 35 mã vùng, mỗi vùng tối đa 200000 SBD, tự dừng sớm nếu gặp
+10000 SBD liên tiếp không có dữ liệu:
+
+```bash
+go run . \
+  -all-regions \
+  -year 2026 \
+  -workers 12 \
+  -retries 7 \
+  -region-limit 200000 \
+  -stop-empty-streak 10000 \
+  -output diem-thi-2026.xlsx
+```
+
+Lệnh này tạo file tổng hợp `diem-thi-2026.xlsx` và các file từng vùng trong thư
+mục `diem-thi-2026-theo-vung/`. Ví dụ Hà Nội sẽ quét từ `01000001` đến tối đa
+`01200000`, nhưng sẽ ngắt sớm khi đã gặp đủ chuỗi SBD trống theo cấu hình.
+
+Quét một dải SBD thủ công:
+
 ```bash
 go run . \
   -start 24000001 \
